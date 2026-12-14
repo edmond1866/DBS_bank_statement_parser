@@ -135,7 +135,7 @@ def is_header_row(row: Series) -> bool:
     bank_account_header_keywords = ['date', 'description', 'withdrawal', 'deposit', 'balance']
     credit_card_header_keywords = ['date', 'description', 'amount']
     # Convert all cells in the row to lowercase strings for case-insensitive comparison
-    row_lower = row.astype(str).str.lower()
+    row_lower = row.fillna("").astype(str).str.lower()
     
     # Check if all header keywords are present in the row
     return (
@@ -231,7 +231,7 @@ def is_bank_account_table(table: pd.DataFrame) -> bool:
     if DEBUG_OUTPUT:
         print(f"DEBUG_OUTPUT: is_bank_account_table input: \n{format_dataframe_for_debug(table)}")
     header_keywords = ['withdrawal', 'deposit', 'balance']
-    header_row = table.iloc[:10].astype(str).apply(lambda x: x.str.lower())
+    header_row = table.iloc[:10].fillna("").astype(str).apply(lambda x: x.str.lower())
     if DEBUG_OUTPUT:
         print(f"DEBUG_OUTPUT: is_bank_account_table output: {all(any(keyword in cell for cell in header_row.values.flatten()) for keyword in header_keywords)}")
     return all(any(keyword in cell for cell in header_row.values.flatten()) for keyword in header_keywords)

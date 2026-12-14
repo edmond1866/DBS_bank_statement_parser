@@ -4,12 +4,14 @@ A Python tool to parse bank statements from PDF files, specifically designed for
 
 ## Requirements
 
-- Python 3.7 or 3.8
+- Python 3.11 or newer
 
 # Installation
 
+This fork updates the parser for current Python (3.11+) and current library versions. Install it from GitHub:
+
 ```
-pip install ocbc-dbs-statement-parser
+pip install git+https://github.com/edmond1866/DBS_bank_statement_parser.git
 ```
 
 or if you're running it from source:
@@ -18,15 +20,18 @@ or if you're running it from source:
 pip install -e .
 ```
 
+(The `ocbc-dbs-statement-parser` package on PyPI is the original 0.2.1 release, which only installs on Python 3.7 or 3.8.)
+
 # Usage
 
 ```
-python -m ocbc-dbs-statement-parser <pdf_path> [--debug] [--verify] [--help]
+ocbc_dbs_statement_parser <pdf_path> [--debug] [--verify] [--help]
 ```
 
-Locally
+or
+
 ```
-python -m ocbc-dbs-statement-parser.cli <pdf_path> [--debug] [--verify][--help]
+python -m ocbc_dbs_statement_parser.cli <pdf_path> [--debug] [--verify] [--help]
 ```
 
 ## Features
@@ -66,10 +71,11 @@ git push && git push --tags
 
 The main dependencies for this project are:
 
-- camelot-py==0.11.0
-- pandas==2.0.3
-- pycountry==24.6.1
-- pypdf==4.3.1
+- camelot-py
+- pandas
+- pdfminer.six
+- pycountry
+- pypdf
 
 For a complete list of dependencies, please refer to the `requirements.txt` file.
 
