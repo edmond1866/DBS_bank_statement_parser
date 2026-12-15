@@ -299,31 +299,50 @@ def get_additional_description(table_slice: pd.DataFrame, non_transaction_marker
         print(f"DEBUG_OUTPUT: get_additional_description output: {' '.join(additional_text)}")
     return ' '.join(additional_text)
 
-def standardize_date(date_str, year=None):    
+DEFAULT_DATE_FORMAT = "%d %B %Y"
+
+def standardize_date(date_str, year=None, date_format=None, statement_month=None):
+    """
+    Parse a statement date such as "05/07", "05 JUL" or "05/07/2024" and format it.
+    date_format: strftime pattern for the output (default "%d %B %Y", e.g. "05 July 2024";
+    "%Y-%m-%d" gives "2024-07-05"). With the default format and no known year, the year
+    is left out, as before.
+    statement_month: month (1-12) of the statement date. A transaction in a later month
+    than the statement belongs to the previous year (e.g. a December purchase on a
+    January statement).
+    """
+    out_format = date_format or DEFAULT_DATE_FORMAT
+
+    def fmt(date):
+        if not year and not date_format:
+            return date.strftime("%d %B")
+        return date.strftime(out_format)
+
     # Helper function to parse date with flexible year
     def parse_date_with_year(date_str, format_str, year):
         for test_year in [year, datetime.now().year]:
             if test_year:
                 try:
-                    return datetime.strptime(f"{date_str} {test_year}", f"{format_str} %Y")
+                    date = datetime.strptime(f"{date_str} {test_year}", f"{format_str} %Y")
                 except ValueError:
                     continue
+                if year and test_year == year and statement_month and date.month > int(statement_month):
+                    date = date.replace(year=date.year - 1)
+                return date
         return None
 
     try:
         # Try parsing with day/month format
         date = parse_date_with_year(date_str, "%d/%m", year)
         if date:
-            if year:
-                return date.strftime("%d %B %Y")
-            return date.strftime("%d %B")
+            return fmt(date)
     except ValueError:
         pass
 
     try:
         # Try parsing with day/month/year format
         date = datetime.strptime(date_str, "%d/%m/%Y")
-        return date.strftime("%d %B %Y")
+        return date.strftime(out_format)
     except ValueError:
         pass
 
@@ -331,9 +350,7 @@ def standardize_date(date_str, year=None):
         # Try parsing with day month abbreviation format
         date = parse_date_with_year(date_str, "%d %b", year)
         if date:
-            if year:
-                return date.strftime("%d %B %Y")
-            return date.strftime("%d %B")
+            return fmt(date)
     except ValueError:
         pass
 
@@ -347,7 +364,7 @@ def format_dataframe_for_debug(df):
     formatted += "})"
     return formatted
 
-def extract_bank_account_transactions(tables: List[pd.DataFrame], statement_year=None) -> List[Dict]:
+def extract_bank_account_transactions(tables: List[pd.DataFrame], statement_year=None, date_format=None, statement_month=None) -> List[Dict]:
     if DEBUG_OUTPUT:
         print(f"DEBUG_OUTPUT: extract_bank_account_transactions input: tables=")
         print("[")
@@ -395,7 +412,7 @@ def extract_bank_account_transactions(tables: List[pd.DataFrame], statement_year
                 for key, col_idx in header_mapping.items():
                     value = clean_text(str(row.iloc[col_idx]))
                     if key == 'Date':
-                        current_transaction[key] = standardize_date(value, statement_year)
+                        current_transaction[key] = standardize_date(value, statement_year, date_format, statement_month)
                     elif key == 'Withdrawal':
                         current_transaction[key] = -parse_amount(value)
                     elif key in ['Deposit', 'Balance']:
@@ -417,7 +434,7 @@ def extract_bank_account_transactions(tables: List[pd.DataFrame], statement_year
         print(f"DEBUG_OUTPUT: extract_bank_account_transactions output: transactions={transactions}")
     return transactions
 
-def extract_credit_card_transactions(tables: List[pd.DataFrame], statement_year=None) -> List[Dict]:
+def extract_credit_card_transactions(tables: List[pd.DataFrame], statement_year=None, date_format=None, statement_month=None) -> List[Dict]:
     if DEBUG_OUTPUT:
         print(f"DEBUG_OUTPUT: extract_credit_card_transactions input: tables=")
         print("[")
@@ -443,7 +460,7 @@ def extract_credit_card_transactions(tables: List[pd.DataFrame], statement_year=
                 for value in row:
                     value_str = clean_text(value)
                     if not date_found and DATE_PATTERN.match(value_str):
-                        current_transaction['Date'] = standardize_date(value_str, statement_year)
+                        current_transaction['Date'] = standardize_date(value_str, statement_year, date_format, statement_month)
                         date_found = True
                     elif not amount_found and CURRENCY_PATTERN.search(value_str):
                         current_transaction['Amount'] = -parse_amount(value_str)
@@ -543,12 +560,12 @@ def make_unrestricted_copy(file_path: str, temp_dir: str) -> str:
         writer.write(f)
     return copy_path
 
-def main(file_path: str):
+def main(file_path: str, date_format: Optional[str] = None):
     with tempfile.TemporaryDirectory() as temp_dir:
         pdf_path = make_unrestricted_copy(file_path, temp_dir)
-        return _main(file_path, pdf_path)
+        return _main(file_path, pdf_path, date_format)
 
-def _main(file_path: str, pdf_path: str):
+def _main(file_path: str, pdf_path: str, date_format: Optional[str] = None):
     if DEBUG_OUTPUT:
         print("\033[95m" + "=" * 80)  # Bright purple
         print(f"Processing file: {file_path}")
@@ -577,10 +594,20 @@ def _main(file_path: str, pdf_path: str):
         print(f"Statement Date: {statement_date}")
         print(f"Statement Year: {statement_year}")
     
+    statement_month = None
+    if statement_date:
+        try:
+            statement_month = datetime.strptime(statement_date, "%d %b %Y").month
+        except ValueError:
+            try:
+                statement_month = datetime.strptime(statement_date, "%d %B %Y").month
+            except ValueError:
+                pass
+
     if any(is_bank_account_table(table) for table in transaction_tables):
-        transactions = extract_bank_account_transactions(transaction_tables, statement_year)
+        transactions = extract_bank_account_transactions(transaction_tables, statement_year, date_format, statement_month)
     else:
-        transactions = extract_credit_card_transactions(transaction_tables, statement_year)
+        transactions = extract_credit_card_transactions(transaction_tables, statement_year, date_format, statement_month)
     
     if not transactions:
         print("No transactions found")
@@ -631,11 +658,14 @@ def verify_transactions(transactions: List[Dict]) -> Dict:
             "balance_matches": balance_matches
         }
 
-def parse_bank_statement(file_path: str, debug: bool = False, verify: bool = False) -> Dict:
+def parse_bank_statement(file_path: str, debug: bool = False, verify: bool = False, date_format: Optional[str] = None) -> Dict:
+    """
+    date_format: optional strftime pattern for transaction dates, e.g. "%Y-%m-%d".
+    """
     global DEBUG_OUTPUT
     DEBUG_OUTPUT = debug
     
-    transactions = main(file_path)
+    transactions = main(file_path, date_format)
     result = {
         "transactions": transactions,
         "verification_data": {}

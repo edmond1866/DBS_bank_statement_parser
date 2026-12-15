@@ -813,5 +813,22 @@ class TestMainFunctions:
         assert statement_date == expected_statement_date
         assert statement_year == expected_statement_year
 
+
+class TestDateFormatOption:
+    @pytest.mark.parametrize("date_str, year, date_format, statement_month, expected", [
+        ("05/07", "2024", "%Y-%m-%d", None, "2024-07-05"),
+        ("05 JUL", "2024", "%Y-%m-%d", None, "2024-07-05"),
+        ("05/07/2024", None, "%Y-%m-%d", None, "2024-07-05"),
+        ("05 JUL", "2024", None, None, "05 July 2024"),
+        ("05 JUL", None, None, None, "05 July"),
+        # December purchase on a January statement belongs to the previous year
+        ("28 DEC", "2027", "%Y-%m-%d", 1, "2026-12-28"),
+        ("03 JAN", "2027", "%Y-%m-%d", 1, "2027-01-03"),
+        ("28 DEC", "2026", "%Y-%m-%d", 12, "2026-12-28"),
+        ("not a date", "2024", "%Y-%m-%d", None, "not a date"),
+    ])
+    def test_standardize_date_formats(self, date_str, year, date_format, statement_month, expected):
+        assert standardize_date(date_str, year, date_format, statement_month) == expected
+
 if __name__ == '__main__':
     pytest.main()
