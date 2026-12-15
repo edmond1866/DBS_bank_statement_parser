@@ -37,7 +37,7 @@ setup(
         "pandas>=2.2",
         "pdfminer.six>=20251230",
         "pycountry>=24.6.1",
-        "pypdf>=6.4",
+        "pypdf[crypto]>=6.4",
     ],
     entry_points={
         "console_scripts": [

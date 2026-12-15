@@ -3,9 +3,9 @@ import pandas as pd
 from pandas import DataFrame, Series
 from pycountry import countries
 from typing import List, Dict, Tuple, Set, Optional
-import re, string
+import os, re, string, tempfile
 from datetime import datetime
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 import warnings
 from decimal import Decimal
 
@@ -521,13 +521,40 @@ def extract_pdf_text(file_path: str) -> str:
         pdf_reader = PdfReader(file)
         return pdf_reader.pages[0].extract_text()
 
+def make_unrestricted_copy(file_path: str, temp_dir: str) -> str:
+    """
+    Bank statements are often encrypted with an owner password whose permission
+    flags forbid text extraction, even though they open without a password.
+    camelot 2.x refuses such files, so decrypt with the empty password into a
+    temporary unencrypted copy. The caller deletes temp_dir when done.
+    Returns file_path unchanged when the PDF is not encrypted.
+    """
+    reader = PdfReader(file_path)
+    if not reader.is_encrypted:
+        return file_path
+    if not reader.decrypt(""):
+        raise ValueError(
+            f"{file_path} needs a password to open, which this parser does not support. "
+            "Save an unprotected copy first."
+        )
+    writer = PdfWriter(clone_from=reader)
+    copy_path = os.path.join(temp_dir, "statement.pdf")
+    with open(copy_path, "wb") as f:
+        writer.write(f)
+    return copy_path
+
 def main(file_path: str):
+    with tempfile.TemporaryDirectory() as temp_dir:
+        pdf_path = make_unrestricted_copy(file_path, temp_dir)
+        return _main(file_path, pdf_path)
+
+def _main(file_path: str, pdf_path: str):
     if DEBUG_OUTPUT:
         print("\033[95m" + "=" * 80)  # Bright purple
         print(f"Processing file: {file_path}")
         print("=" * 80 + "\033[0m")  # Reset color
     
-    tables = extract_tables(file_path)
+    tables = extract_tables(pdf_path)
     
     transaction_tables: List[pd.DataFrame] = []
     statement_date = None
@@ -537,7 +564,7 @@ def main(file_path: str):
         if is_transaction:
             transaction_tables.append(processed_table)
         if not statement_date:
-            pdf_text = extract_pdf_text(file_path)
+            pdf_text = extract_pdf_text(pdf_path)
             statement_date, statement_year = extract_statement_date(processed_table, pdf_text)
     
     if not statement_year:
