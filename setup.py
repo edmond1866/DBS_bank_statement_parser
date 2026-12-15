@@ -5,7 +5,7 @@ def get_version():
     version = os.environ.get('GITHUB_REF_NAME')
     if version and version.startswith('v'):
         return version[1:]  # Remove 'v' prefix
-    return '0.3.0'  # Default version if not a release
+    return '0.4.0'  # Default version if not a release
 
 with open("README.md", "r", encoding="utf-8") as fh:
     long_description = fh.read()
@@ -37,7 +37,7 @@ setup(
         "pandas>=2.2",
         "pdfminer.six>=20251230",
         "pycountry>=24.6.1",
-        "pypdf[crypto]>=6.4",
+        "pypdf[crypto]>=7.2",
     ],
     entry_points={
         "console_scripts": [

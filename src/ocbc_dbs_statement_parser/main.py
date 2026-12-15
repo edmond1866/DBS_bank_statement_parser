@@ -3,7 +3,7 @@ import pandas as pd
 from pandas import DataFrame, Series
 from pycountry import countries
 from typing import List, Dict, Tuple, Set, Optional
-import os, re, string, tempfile
+import os, re, string, sys, tempfile
 from datetime import datetime
 from pypdf import PdfReader, PdfWriter
 import warnings
@@ -272,7 +272,8 @@ def is_location(value_str):
 
 NON_TRANSACTION_MARKERS = {
     'BALANCE B/F', 'BALANCE C/F', 'SUB-TOTAL', 'SUBTOTAL', 'TOTAL', 'NEW TRANSACTIONS',
-    'Total Balance Carried Forward'
+    'TOTAL BALANCE CARRIED FORWARD', 'BALANCE CARRIED FORWARD', 'BALANCE BROUGHT FORWARD',
+    'ACCOUNT NO', 'CURRENCY:', 'TRANSACTION DETAILS AS'
 }
 
 def get_additional_description(table_slice: pd.DataFrame, non_transaction_markers: Set[str]) -> str:
@@ -490,6 +491,207 @@ def extract_credit_card_transactions(tables: List[pd.DataFrame], statement_year=
         print(f"DEBUG_OUTPUT: extract_credit_card_transactions output: transactions={transactions}")
     return transactions
 
+def mask_account_number(number: Optional[str]) -> Optional[str]:
+    """Keep only the last 4 digits: "123-456789-0" -> "****789-0", "4119 1100 1234 5678" -> "****5678"."""
+    if not number:
+        return None
+    digit_positions = [i for i, ch in enumerate(number) if ch.isdigit()]
+    if len(digit_positions) <= 4:
+        return number
+    return "****" + number[digit_positions[-4]:]
+
+# "Account No. 123-456789-0" in a bank statement section header
+ACCOUNT_NO_PATTERN = re.compile(r'Account\s+No\.?\s*:?\s*(\d[\d\- ]{4,}\d)', re.IGNORECASE)
+
+def find_account_header(row: Series) -> Optional[Tuple[Optional[str], str]]:
+    """If the row is an account section header, return (account name, account number)."""
+    cells = [clean_text(c) for c in row]
+    for i, cell in enumerate(cells):
+        match = ACCOUNT_NO_PATTERN.search(cell)
+        if match:
+            name_parts = [cell[:match.start()].strip()] + [c for j, c in enumerate(cells) if j != i]
+            name = ' '.join(part for part in name_parts if part).strip()
+            return (name or None), match.group(1).strip()
+    return None
+
+def split_tables_by_account(tables: List[pd.DataFrame]) -> List[Dict]:
+    """
+    Split transaction tables into one section per account. A new section starts at
+    each "Account No." header row; a table or page with no header (or a repeated
+    header for the same number) continues the current account.
+    Returns [{"name", "number", "tables": [DataFrame, ...]}].
+    """
+    sections: List[Dict] = []
+    current: Optional[Dict] = None
+
+    def section_for(name, number):
+        for section in sections:
+            if section["number"] == number:
+                if not section["name"] and name:
+                    section["name"] = name
+                return section
+        section = {"name": name, "number": number, "tables": []}
+        sections.append(section)
+        return section
+
+    def add_chunk(chunk):
+        nonlocal current
+        if chunk.empty:
+            return
+        if current is None:
+            current = section_for(None, None)
+        current["tables"].append(chunk)
+
+    for table in tables:
+        start = 0
+        for pos in range(len(table)):
+            header = find_account_header(table.iloc[pos])
+            if header:
+                add_chunk(table.iloc[start:pos])
+                current = section_for(*header)
+                start = pos
+        add_chunk(table.iloc[start:])
+    return sections
+
+# DBS credit card statements, read from the page text
+MONTHS = 'JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC'
+CARD_HEADER_PATTERN = re.compile(r'^(.*?)\s*CARD NO\.?\s*:?\s*(\d[\d ]{10,22}\d)$', re.IGNORECASE)
+CARD_TXN_START_PATTERN = re.compile(rf'^(\d{{1,2}} (?:{MONTHS}))\s+(.*)$', re.IGNORECASE)
+CARD_AMOUNT_TAIL_PATTERN = re.compile(r'^(.*?)\s+(\d{1,3}(?:,\d{3})*\.\d{2})(\s*CR)?$', re.IGNORECASE)
+CARD_AMOUNT_ONLY_PATTERN = re.compile(r'^(\d{1,3}(?:,\d{3})*\.\d{2})(\s*CR)?$', re.IGNORECASE)
+CARD_PREVIOUS_BALANCE_PATTERN = re.compile(r'^PREVIOUS BALANCE\s+(\d{1,3}(?:,\d{3})*\.\d{2})(\s*CR)?$', re.IGNORECASE)
+CARD_TOTAL_PATTERN = re.compile(r'^TOTAL:\s*(\d{1,3}(?:,\d{3})*\.\d{2})(\s*CR)?$', re.IGNORECASE)
+CARD_EXCLUDED_PATTERN = re.compile(r'AUTO-PYT FROM ACCT#\d+ REF NO: \d+|PAYMENT BY GIRO')
+
+def _signed_card_amount(value: str, cr: Optional[str]) -> float:
+    """Card line amount as the parser reports it: charges negative, credits (CR) positive."""
+    amount = float(value.replace(',', ''))
+    return amount if cr else -amount
+
+def _signed_card_balance(value: str, cr: Optional[str]) -> float:
+    """Card balance owed: positive, or negative when in credit (CR)."""
+    amount = float(value.replace(',', ''))
+    return -amount if cr else amount
+
+def extract_credit_card_sections_from_text(pages_text: List[str], statement_year=None, date_format=None, statement_month=None) -> List[Dict]:
+    """
+    Parse DBS-style card statements from the page text. Each card section starts at a
+    "... CARD NO.: 1234 5678 9012 3456" line and ends at its "TOTAL:" line. Transactions
+    whose amount is not on the date line (payments, foreign currency) take their amount
+    from the next line that holds only an amount.
+    Returns [{"name", "number", "transactions", "all_transactions", "previous_balance",
+    "statement_total"}], or [] when no card header is found.
+    """
+    cards: List[Dict] = []
+    card: Optional[Dict] = None
+    pending: Optional[Dict] = None
+
+    def add(date_str, description, value, cr):
+        transaction = {
+            'Date': standardize_date(date_str, statement_year, date_format, statement_month),
+            'Amount': _signed_card_amount(value, cr),
+            'Description': clean_text(description),
+        }
+        card['all_transactions'].append(transaction)
+        if not CARD_EXCLUDED_PATTERN.search(transaction['Description']):
+            card['transactions'].append(transaction)
+
+    for raw_line in '\n'.join(pages_text).splitlines():
+        line = clean_text(raw_line)
+        if not line:
+            continue
+
+        match = CARD_HEADER_PATTERN.match(line)
+        if match:
+            card = {"name": match.group(1).strip() or None, "number": match.group(2).strip(),
+                    "transactions": [], "all_transactions": [], "previous_balance": None,
+                    "statement_total": None, "closed": False}
+            cards.append(card)
+            pending = None
+            continue
+        if card is None or card["closed"]:
+            continue
+
+        match = CARD_TOTAL_PATTERN.match(line)
+        if match:
+            card["statement_total"] = _signed_card_balance(*match.groups())
+            card["closed"] = True
+            pending = None
+            continue
+
+        match = CARD_PREVIOUS_BALANCE_PATTERN.match(line)
+        if match:
+            card["previous_balance"] = _signed_card_balance(*match.groups())
+            continue
+
+        match = CARD_TXN_START_PATTERN.match(line)
+        if match:
+            pending = None
+            date_str, rest = match.groups()
+            amount = CARD_AMOUNT_TAIL_PATTERN.match(rest)
+            if amount:
+                add(date_str, amount.group(1), amount.group(2), amount.group(3))
+            else:
+                pending = {"date": date_str, "description": [rest]}
+            continue
+
+        if pending:
+            amount = CARD_AMOUNT_ONLY_PATTERN.match(line)
+            if amount:
+                add(pending["date"], ' '.join(pending["description"]), amount.group(1), amount.group(2))
+                pending = None
+            elif line.upper().startswith(('SUB-TOTAL', 'SUBTOTAL')):
+                pending = None
+            else:
+                pending["description"].append(line)
+
+    for card in cards:
+        del card["closed"]
+    return cards
+
+def verify_card_section(section: Dict) -> Dict:
+    """Check that previous balance + charges - credits equals the card's TOTAL."""
+    all_transactions = section.get("all_transactions", section["transactions"])
+    charges = sum(Decimal(str(t['Amount'])) for t in all_transactions if t['Amount'] < 0)
+    credits = sum(Decimal(str(t['Amount'])) for t in all_transactions if t['Amount'] > 0)
+    previous = section.get("previous_balance")
+    total = section.get("statement_total")
+    calculated = None
+    matches = None
+    if previous is not None and total is not None:
+        calculated = Decimal(str(previous)) - charges - credits
+        matches = abs(calculated - Decimal(str(total))) < Decimal('0.01')
+    return {
+        "previous_balance": previous,
+        "total_charges": round(-charges, 2),
+        "total_credits": round(credits, 2),
+        "total_from_statement": total,
+        "total_from_calculations": round(calculated, 2) if calculated is not None else None,
+        "balance_matches": matches,
+    }
+
+STATEMENT_DATE_TEXT_PATTERNS = [
+    # header row "STATEMENT DATE  CREDIT LIMIT ..." with the values on the next line
+    re.compile(r'STATEMENT DATE\b[^\n]*\n\s*(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})', re.IGNORECASE),
+    re.compile(r'STATEMENT DATE\s*:?\s*(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})', re.IGNORECASE),
+    # "Account Summary as at 30 Sep 2026"
+    re.compile(r'\bas (?:at|of)\s+(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})', re.IGNORECASE),
+]
+
+def find_statement_date_in_text(text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Statement date from the page text, as ("30 Sep 2026", "2026"), or (None, None)."""
+    for pattern in STATEMENT_DATE_TEXT_PATTERNS:
+        for match in pattern.finditer(text or ''):
+            date_str = clean_text(match.group(1))
+            for fmt in ("%d %b %Y", "%d %B %Y"):
+                try:
+                    date = datetime.strptime(date_str, fmt)
+                except ValueError:
+                    continue
+                if 2010 <= date.year <= min(2050, datetime.now().year + 1):
+                    return date.strftime("%d %b %Y"), str(date.year)
+    return None, None
+
 def extract_statement_date(table: pd.DataFrame, pdf_text: str) -> Tuple[Optional[str], Optional[str]]:
     # Patterns to match
     if DEBUG_OUTPUT:
@@ -538,6 +740,10 @@ def extract_pdf_text(file_path: str) -> str:
         pdf_reader = PdfReader(file)
         return pdf_reader.pages[0].extract_text()
 
+def extract_pages_text(file_path: str) -> List[str]:
+    with open(file_path, 'rb') as file:
+        return [page.extract_text() or '' for page in PdfReader(file).pages]
+
 def make_unrestricted_copy(file_path: str, temp_dir: str) -> str:
     """
     Bank statements are often encrypted with an owner password whose permission
@@ -565,55 +771,72 @@ def main(file_path: str, date_format: Optional[str] = None):
         pdf_path = make_unrestricted_copy(file_path, temp_dir)
         return _main(file_path, pdf_path, date_format)
 
-def _main(file_path: str, pdf_path: str, date_format: Optional[str] = None):
+def _main(file_path: str, pdf_path: str, date_format: Optional[str] = None) -> Dict:
+    """
+    Returns {"type": "bank_account" | "credit_card", "statement_date": "30 Sep 2026" or None,
+    "sections": [{"name", "number", "transactions", ...}]}.
+    """
     if DEBUG_OUTPUT:
         print("\033[95m" + "=" * 80)  # Bright purple
         print(f"Processing file: {file_path}")
         print("=" * 80 + "\033[0m")  # Reset color
-    
+
     tables = extract_tables(pdf_path)
-    
+    pages_text = extract_pages_text(pdf_path)
+    first_page_text = pages_text[0] if pages_text else ''
+
     transaction_tables: List[pd.DataFrame] = []
-    statement_date = None
-    statement_year = None
+    seen_tables: List[pd.DataFrame] = []
+    statement_date, statement_year = find_statement_date_in_text(first_page_text)
     for table in tables:
+        # camelot sometimes returns the same table twice; count it once
+        if any(table.shape == seen.shape and table.equals(seen) for seen in seen_tables):
+            continue
+        seen_tables.append(table)
         processed_table, is_transaction = clean_and_detect_transaction_table(table)
         if is_transaction:
             transaction_tables.append(processed_table)
         if not statement_date:
-            pdf_text = extract_pdf_text(pdf_path)
-            statement_date, statement_year = extract_statement_date(processed_table, pdf_text)
-    
+            statement_date, statement_year = extract_statement_date(processed_table, first_page_text)
+
     if not statement_year:
         # If no year found in tables, try to extract from filename
         year_match = re.search(r'(20[1-4][0-9]|2050)', file_path)
         if year_match:
             statement_year = year_match.group(1)
-    
-    if DEBUG_OUTPUT:
-        print(f"Statement Date: {statement_date}")
-        print(f"Statement Year: {statement_year}")
-    
+
     statement_month = None
     if statement_date:
-        try:
-            statement_month = datetime.strptime(statement_date, "%d %b %Y").month
-        except ValueError:
+        for fmt in ("%d %b %Y", "%d %B %Y"):
             try:
-                statement_month = datetime.strptime(statement_date, "%d %B %Y").month
+                statement_month = datetime.strptime(statement_date, fmt).month
+                break
             except ValueError:
                 pass
 
+    if DEBUG_OUTPUT:
+        print(f"Statement Date: {statement_date}")
+        print(f"Statement Year: {statement_year}")
+
     if any(is_bank_account_table(table) for table in transaction_tables):
-        transactions = extract_bank_account_transactions(transaction_tables, statement_year, date_format, statement_month)
+        statement_type = "bank_account"
+        sections = []
+        for section in split_tables_by_account(transaction_tables):
+            section["transactions"] = extract_bank_account_transactions(section.pop("tables"), statement_year, date_format, statement_month)
+            if section["transactions"] or section["number"]:
+                sections.append(section)
     else:
-        transactions = extract_credit_card_transactions(transaction_tables, statement_year, date_format, statement_month)
-    
-    if not transactions:
-        print("No transactions found")
-        return []
-    
-    return transactions
+        statement_type = "credit_card"
+        sections = extract_credit_card_sections_from_text(pages_text, statement_year, date_format, statement_month)
+        if not any(section["all_transactions"] for section in sections):
+            # Not a DBS-style card statement: fall back to reading the tables
+            sections = [{"name": None, "number": None,
+                         "transactions": extract_credit_card_transactions(transaction_tables, statement_year, date_format, statement_month)}]
+
+    if not any(section["transactions"] for section in sections):
+        print("No transactions found", file=sys.stderr)
+
+    return {"type": statement_type, "statement_date": statement_date, "sections": sections}
 
 def verify_transactions(transactions: List[Dict]) -> Dict:
     total_deposits = sum(Decimal(str(t.get('Deposit', 0) or 0)) for t in transactions)
@@ -660,20 +883,46 @@ def verify_transactions(transactions: List[Dict]) -> Dict:
 
 def parse_bank_statement(file_path: str, debug: bool = False, verify: bool = False, date_format: Optional[str] = None) -> Dict:
     """
-    date_format: optional strftime pattern for transaction dates, e.g. "%Y-%m-%d".
+    Parse a bank account or credit card statement PDF.
+
+    Returns:
+        {
+          "statement": {"type": "bank_account" | "credit_card", "statement_date": ...},
+          "accounts": [
+            {"account_name": ..., "account_number": "****789-0",
+             "transactions": [...], "verification_data": {...}},   # verification_data with verify=True
+            ...
+          ]
+        }
+    Account and card numbers keep only their last 4 digits.
+    date_format: optional strftime pattern for dates, e.g. "%Y-%m-%d".
     """
     global DEBUG_OUTPUT
     DEBUG_OUTPUT = debug
-    
-    transactions = main(file_path, date_format)
-    result = {
-        "transactions": transactions,
-        "verification_data": {}
+
+    parsed = main(file_path, date_format)
+
+    statement_date = parsed["statement_date"]
+    if statement_date:
+        statement_date = datetime.strptime(statement_date, "%d %b %Y").strftime(date_format or DEFAULT_DATE_FORMAT)
+
+    accounts = []
+    for section in parsed["sections"]:
+        account = {
+            "account_name": section.get("name"),
+            "account_number": mask_account_number(section.get("number")),
+            "transactions": section["transactions"],
+        }
+        if verify:
+            if parsed["type"] == "credit_card" and section.get("statement_total") is not None:
+                account["verification_data"] = verify_card_section(section)
+            else:
+                account["verification_data"] = verify_transactions(section["transactions"])
+        accounts.append(account)
+
+    return {
+        "statement": {"type": parsed["type"], "statement_date": statement_date},
+        "accounts": accounts,
     }
-
-    if verify:
-        result["verification_data"] = verify_transactions(transactions)
-
-    return result
 
 __all__ = ['parse_bank_statement', 'verify_transactions']

@@ -2,5 +2,5 @@ camelot-py>=2.0
 pandas>=2.2
 pdfminer.six>=20251230
 pycountry>=24.6.1
-pypdf[crypto]>=6.4
+pypdf[crypto]>=7.2
 pytest
